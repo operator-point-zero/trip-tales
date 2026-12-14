@@ -126,65 +126,111 @@ import User from "../../models/userModel/User.js";
 import { SignJWT } from "jose";
 import { verifyToken } from "../../middleware/authMiddleware.js";
 import { sendEmail } from "../../services/emailService.js";
+import {
+  InvalidIdentityTokenError,
+  verifyAppleIdToken,
+  verifyGoogleIdToken,
+} from "../../services/identityTokens.js";
 
 const router = express.Router();
 
-// ✅ User Login / Signup
+const escapeHtml = (value) =>
+  String(value).replace(/[&<>"']/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[char]);
+
+const optionalString = (value, maxLength) =>
+  typeof value === "string" && value.trim() ? value.trim().slice(0, maxLength) : null;
+
+const optionalHttpUrl = (value) => {
+  const url = optionalString(value, 2048);
+  return url && /^https:\/\//i.test(url) ? url : null;
+};
+
+// User Login / Signup.
+// The app sends the ID token it received from Google or Apple. The identity (provider user ID and
+// email) is taken from that verified token, never from other request fields.
 router.post("/login", async (req, res) => {
   try {
-    const { googleId, appleId, email, name, profPicUrl, authProvider, fcmToken } = req.body;
+    const { authProvider, idToken, fcmToken } = req.body;
 
-    if (!email) return res.status(400).json({ error: "Email is required" });
-    if (!authProvider || !["google", "apple"].includes(authProvider)) {
+    if (!["google", "apple"].includes(authProvider)) {
       return res.status(400).json({ error: "Valid authProvider (google or apple) is required" });
     }
-    if ((authProvider === "google" && !googleId) || (authProvider === "apple" && !appleId)) {
-      return res.status(400).json({ error: `${authProvider}Id is required when using ${authProvider} authentication` });
+    if (typeof idToken !== "string" || !idToken) {
+      return res.status(400).json({ error: "idToken is required" });
     }
 
-    const providerId = authProvider === "google" ? { googleId } : { appleId };
-    let user = await User.findOne(providerId);
+    let identity;
+    try {
+      identity = authProvider === "google"
+        ? await verifyGoogleIdToken(idToken)
+        : await verifyAppleIdToken(idToken);
+    } catch (error) {
+      if (error instanceof InvalidIdentityTokenError) {
+        return res.status(401).json({ error: "Sign-in could not be verified. Please sign in again." });
+      }
+      throw error;
+    }
+
+    const providerField = authProvider === "google" ? "googleId" : "appleId";
+    // Apple sends the user's name to the app only on first sign-in; Google includes it in the token.
+    const name = identity.name || optionalString(req.body.name, 200);
+    const profPicUrl = identity.picture || optionalHttpUrl(req.body.profPicUrl);
+    const newFcmToken = optionalString(fcmToken, 4096);
+
+    let user = await User.findOne({ [providerField]: identity.subject });
 
     if (!user) {
-      const existingUserWithEmail = await User.findOne({ email });
+      if (!identity.email) {
+        return res.status(400).json({ error: "Your sign-in provider did not share an email address." });
+      }
+      if (!identity.emailVerified) {
+        return res.status(403).json({ error: "Your email address must be verified with your sign-in provider." });
+      }
+
+      const existingUserWithEmail = await User.findOne({ email: identity.email });
 
       if (existingUserWithEmail) {
-        if (authProvider === "google" && !existingUserWithEmail.googleId) {
-          existingUserWithEmail.googleId = googleId;
-        } else if (authProvider === "apple" && !existingUserWithEmail.appleId) {
-          existingUserWithEmail.appleId = appleId;
+        // Link this provider only when the account has no identity from it yet. An account already
+        // tied to a different Google or Apple user must not be taken over by matching the email.
+        if (existingUserWithEmail[providerField]) {
+          return res.status(409).json({
+            error: "This email is already linked to a different account. Sign in with the account you used before.",
+          });
         }
+        existingUserWithEmail[providerField] = identity.subject;
         existingUserWithEmail.authProvider = authProvider;
         if (name) existingUserWithEmail.name = name;
         if (profPicUrl) existingUserWithEmail.profPicUrl = profPicUrl;
-        if (fcmToken) existingUserWithEmail.fcmToken = fcmToken;
+        if (newFcmToken) existingUserWithEmail.fcmToken = newFcmToken;
 
         await existingUserWithEmail.save();
         user = existingUserWithEmail;
       } else {
         user = new User({
-          email,
+          email: identity.email,
           name: name || "",
           profPicUrl: profPicUrl || "",
           authProvider,
-          fcmToken: fcmToken || null,
-          ...(authProvider === "google" ? { googleId } : { appleId })
+          fcmToken: newFcmToken,
+          [providerField]: identity.subject,
         });
         await user.save();
 
         const welcomeHtml = `
-          <h2>Welcome to Our App, ${name || "User"}! 🎉</h2>
+          <h2>Welcome to Our App, ${escapeHtml(name || "User")}! 🎉</h2>
           <p>We’re excited to have you onboard. Start exploring today!</p>
           <p>Happy touring!</p>
           <p>🚀 The Tour Guide Team</p>
         `;
-        await sendEmail(email, "🎉 Welcome to Our App!", welcomeHtml);
+        try {
+          await sendEmail(identity.email, "🎉 Welcome to Our App!", welcomeHtml);
+        } catch (emailError) {
+          console.error("Failed to send welcome email:", emailError);
+        }
       }
-    } else {
-      if (fcmToken && user.fcmToken !== fcmToken) {
-        user.fcmToken = fcmToken;
-        await user.save();
-      }
+    } else if (newFcmToken && user.fcmToken !== newFcmToken) {
+      user.fcmToken = newFcmToken;
+      await user.save();
     }
 
     const token = await new SignJWT({
@@ -210,7 +256,7 @@ router.post("/login", async (req, res) => {
 
   } catch (error) {
     console.error("🚨 Login Error:", error);
-    res.status(500).json({ error: "Server error. Please try again later.", details: error.message });
+    res.status(500).json({ error: "Server error. Please try again later." });
   }
 });
 

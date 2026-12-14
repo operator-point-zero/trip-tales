@@ -7,7 +7,7 @@ The Express API is deployed as a Vercel Function. MongoDB remains the applicatio
 1. Import this GitHub repository into Vercel and deploy it as an Express project.
 2. Connect an existing MongoDB Atlas cluster through the Vercel Marketplace, or use the existing cluster. Set `MONGO_URI` in Vercel's **Project Settings → Environment Variables** to that cluster's connection string. **Do not create a new empty cluster if you want to keep the current data.** Ensure the Atlas network access settings permit Vercel connections.
 3. In the Vercel project's **Storage** tab, create a **public Blob** store and connect it to the project. Vercel provides the Blob credentials to the deployment. For local development, run `vercel env pull` after linking the project and connecting the store.
-4. Add the app's runtime environment variables in Vercel for Production (and Preview if needed): `JWT_SECRET`, `CRON_SECRET`, AI/TTS provider keys, and any optional email or OSM settings listed below. `CRON_SECRET` must be a random value of at least 16 characters; Vercel sends it to the scheduled endpoint automatically.
+4. Add the app's runtime environment variables in Vercel for Production (and Preview if needed): `JWT_SECRET`, `CRON_SECRET`, the sign-in and RevenueCat settings described under **Sign-in and purchases**, AI/TTS provider keys, and any optional email or OSM settings listed below. `CRON_SECRET` must be a random value of at least 16 characters; Vercel sends it to the scheduled endpoint automatically.
 5. Redeploy after setting environment variables. Verify `/` and `/api/test-ai` on the deployed URL.
 
 The public `GET /api/health` endpoint checks MongoDB, Nominatim, Overpass, and Resend authentication (when configured). It reports environment-variable presence without returning values. AI and speech are reported as skipped so public requests cannot trigger provider usage charges. Blob is checked for token configuration only, not by uploading a test file. The Resend check does not send an email. Google Cloud Storage is reported as unused by this backend.
@@ -77,6 +77,21 @@ These safeguards reduce but cannot eliminate hallucinations. AI-generated narrat
 Generated stops rotate through distinct writing styles (such as curious companion, field notes, museum audio guide, storyteller, thoughtful conversation, and reflective). The selected style is returned as `narrationStyle` and stored with generated tour stops; older cached narrations are bypassed after style changes. This varies the script, not the synthesized speaker voice: TTS voice selection remains controlled by `TTS_VOICE` and its language overrides.
 
 Nearby OSM records with the same normalized name within 50 metres, or the same OSM element ID, are merged before tour selection. Places with linked Wikipedia or Wikidata references may appear in up to two differently themed experiences; other places appear only once. This keeps duplicates down while allowing a sourced landmark to fit more than one tour.
+
+## Sign-in and purchases
+
+`POST /api/auth/login` takes `{ authProvider, idToken, name?, profPicUrl?, fcmToken? }`. `authProvider` is `google` or `apple`, and `idToken` is the ID token the app received from Google Sign-In or Sign in with Apple. The backend verifies the token's signature, issuer, audience and expiry, and takes the provider user ID and email from the verified token; `googleId`, `appleId` and `email` in the request body are ignored. A new provider identity is linked to an existing account with the same email only when the provider has verified that email and the account has no identity from that provider yet.
+
+- `GOOGLE_CLIENT_IDS`: comma-separated OAuth client IDs the app signs in with. Include the Android/web client ID (the `client_type: 3` entry in `google-services.json`, which Android uses as the token audience) and the iOS client ID (`CLIENT_ID` in `GoogleService-Info.plist`).
+- `APPLE_CLIENT_IDS`: comma-separated iOS bundle IDs (and Services IDs, if Sign in with Apple is used on the web). Required only for Apple sign-in.
+
+Entitlements come only from RevenueCat. The app must call `Purchases.logIn(<user id>)` with the backend user ID so that it is the RevenueCat app user ID.
+
+- `POST /api/purchases` requires `Authorization: Bearer <token>`. It ignores the request body, reads the signed-in user from RevenueCat's REST API, and replaces the stored subscription with the active subscription RevenueCat reports (or `free`). Non-subscription products named `tour_<experienceId>` are added to purchased tours.
+- `GET /api/purchases/verify/:userId` requires `Authorization: Bearer <token>`, and `userId` must be the signed-in user.
+- `POST /api/payments/webhook` accepts RevenueCat webhooks only when the `Authorization` header equals `REVENUECAT_WEBHOOK_AUTH`. Set the same value as the webhook's authorization header in the RevenueCat dashboard. Each event re-reads the customer from RevenueCat's API rather than trusting the payload.
+- `REVENUECAT_SECRET_API_KEY`: a RevenueCat secret API key (v1, starts with `sk_`). Keep it server-side only.
+- `REVENUECAT_WEBHOOK_AUTH`: a long random value shared with the RevenueCat webhook configuration.
 
 ## Account deletion
 

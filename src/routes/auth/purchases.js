@@ -1,117 +1,57 @@
-// export default router;
 import express from 'express';
-import mongoose from 'mongoose';
-import User from "../../models/userModel/User.js"; // Adjust path if needed
+import User from "../../models/userModel/User.js";
+import { verifyToken } from "../../middleware/authMiddleware.js";
+import { RevenueCatConfigError, syncUserPurchases } from "../../services/revenueCat.js";
 
 const router = express.Router();
 
 /**
  * @route POST /api/purchases
- * @desc Process purchase data from RevenueCat and update user records
- * @access Private
+ * @desc Refresh the signed-in user's subscription and purchased tours from RevenueCat.
+ *       The app calls this after a purchase or restore. Fields in the request body are ignored:
+ *       entitlements come only from RevenueCat, for the user named in the auth token.
+ * @access Private (Authorization: Bearer <token>)
  */
-router.post('/', async (req, res) => {
+router.post('/', verifyToken, async (req, res) => {
   try {
-    const { userId, productId, packageId, purchaseToken, purchaseType } = req.body;
-
-    if (!userId || !productId || !packageId || !purchaseType) {
-      return res.status(400).json({ 
-        success: false, 
-        message: 'Missing required fields' 
-      });
-    }
-
-    // Find the user by their ID
-    const user = await User.findById(userId);
+    const user = await User.findById(req.user.id);
     if (!user) {
-      return res.status(404).json({ 
-        success: false, 
-        message: 'User not found' 
-      });
+      return res.status(404).json({ success: false, message: 'User not found' });
     }
 
-    // Relax ObjectId validation for productId
-    let validProductId = productId;  // Directly use as string if it's invalid length
+    const { subscription, purchasedTours } = await syncUserPurchases(user);
 
-    if (mongoose.Types.ObjectId.isValid(productId)) {
-      validProductId = new mongoose.Types.ObjectId(productId);
-    } else {
-      // If it's not a valid ObjectId, we use it as a string
-      console.log(`Invalid ObjectId length for productId: ${productId}`);
-    }
-
-    // Handle different purchase types
-    if (purchaseType === 'subscription') {
-      // Calculate expiry date based on package type
-      const expiryDate = calculateExpiryDate(packageId);
-      
-      // Determine subscription status based on package
-      let status = 'free';
-      if (packageId.includes('monthly')) {
-        status = 'monthly';
-      } else if (packageId.includes('annual')) {
-        status = 'annual';
-      }
-
-      // Update user's subscription details
-      user.subscription = {
-        status,
-        expiryDate
-      };
-      
-      await user.save();
-
-      return res.status(200).json({
-        success: true,
-        message: 'Subscription processed successfully',
-        data: {
-          subscriptionStatus: status,
-          expiryDate
-        }
-      });
-    } 
-    else if (purchaseType === 'one_time') {
-      // For one-time purchases, add the tour to purchasedTours if it's not already there
-      const tourId = validProductId; // Use validProductId (string or ObjectId)
-
-      if (!user.purchasedTours.some(id => id.equals(tourId))) {
-        user.purchasedTours.push(tourId);
-        await user.save();
-      }
-
-      return res.status(200).json({
-        success: true,
-        message: 'One-time purchase processed successfully',
-        data: {
-          purchasedTour: productId
-        }
-      });
-    } 
-    else {
-      return res.status(400).json({
-        success: false,
-        message: 'Invalid purchase type'
-      });
-    }
-  } catch (error) {
-    console.error('Error processing purchase:', error);
-    return res.status(500).json({
-      success: false,
-      message: 'Server error processing purchase',
-      error: error.message
+    return res.status(200).json({
+      success: true,
+      message: 'Purchases synced with RevenueCat',
+      data: {
+        subscriptionStatus: subscription.status,
+        expiryDate: subscription.expiryDate,
+        purchasedTours,
+      },
     });
+  } catch (error) {
+    if (error instanceof RevenueCatConfigError) {
+      console.error(error.message);
+      return res.status(503).json({ success: false, message: 'Purchase verification is not available' });
+    }
+    console.error('Error syncing purchases:', error.message);
+    return res.status(502).json({ success: false, message: 'Could not verify purchases. Please try again.' });
   }
 });
 
 /**
  * @route GET /api/purchases/verify/:userId
- * @desc Verify user's active subscriptions and purchases, auto-update if expired
- * @access Private
+ * @desc Return the signed-in user's subscription and purchases, downgrading an expired subscription.
+ * @access Private (Authorization: Bearer <token>); userId must be the signed-in user.
  */
-router.get('/verify/:userId', async (req, res) => {
+router.get('/verify/:userId', verifyToken, async (req, res) => {
   try {
     const { userId } = req.params;
-    
+    if (userId !== req.user.id) {
+      return res.status(403).json({ success: false, message: 'Forbidden' });
+    }
+
     const user = await User.findById(userId);
     if (!user) {
       return res.status(404).json({ 
@@ -129,12 +69,10 @@ router.get('/verify/:userId', async (req, res) => {
         hasActiveSubscription = true;
       } else {
         // Subscription expired
-        if (user.subscription.status !== 'free' || user.subscription.expiryDate !== null) {
-          user.subscription.status = 'free';
-          user.subscription.expiryDate = null;
-          needsSave = true;
-          console.log(`User ${userId} subscription expired, downgraded to free.`);
-        }
+        user.subscription.status = 'free';
+        user.subscription.expiryDate = null;
+        needsSave = true;
+        console.log(`User ${userId} subscription expired, downgraded to free.`);
       }
     }
 
@@ -157,31 +95,9 @@ router.get('/verify/:userId', async (req, res) => {
     console.error('Error verifying purchases:', error);
     return res.status(500).json({
       success: false,
-      message: 'Server error verifying purchases',
-      error: error.message
+      message: 'Server error verifying purchases'
     });
   }
 });
 
-/**
- * Helper function to calculate expiry date based on package type
- */
-function calculateExpiryDate(packageId) {
-  const now = new Date();
-  
-  if (packageId.includes('annual')) {
-    return new Date(now.setFullYear(now.getFullYear() + 1));
-  } else if (packageId.includes('sixMonth')) {
-    return new Date(now.setMonth(now.getMonth() + 6));
-  } else if (packageId.includes('threeMonth')) {
-    return new Date(now.setMonth(now.getMonth() + 3));
-  } else if (packageId.includes('twoMonth')) {
-    return new Date(now.setMonth(now.getMonth() + 2));
-  } else {
-    // Default to monthly
-    return new Date(now.setMonth(now.getMonth() + 1));
-  }
-}
-
 export default router;
-
