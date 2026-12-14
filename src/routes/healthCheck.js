@@ -3,6 +3,7 @@ import dotenv from "dotenv";
 import express from "express";
 import mongoose from "mongoose";
 import connectDB from "../config/db.js";
+import { getOverpassEndpoints, queryOverpass } from "../services/overpass.js";
 
 dotenv.config();
 
@@ -36,7 +37,12 @@ const environmentKeys = [
   "EMAIL_FROM",
   "OSM_NOMINATIM_URL",
   "OSM_OVERPASS_URL",
+  "OSM_OVERPASS_URLS",
   "OSM_CONTACT_EMAIL",
+  "GOOGLE_CLIENT_IDS",
+  "APPLE_CLIENT_IDS",
+  "REVENUECAT_SECRET_API_KEY",
+  "REVENUECAT_WEBHOOK_AUTH",
 ];
 
 const makeCheck = async (callback) => {
@@ -70,21 +76,31 @@ const checkNominatim = async () => {
   }
 };
 
+// Probes every configured Overpass server at once. Tour discovery tries them in order, so the
+// check passes when at least one works; each server's result is listed under `servers`.
 const checkOverpass = async () => {
-  const response = await axios.post(
-    process.env.OSM_OVERPASS_URL || "https://overpass-api.de/api/interpreter",
-    "data=" + encodeURIComponent("[out:json];node(1);out;"),
-    {
-      headers: {
-        "Content-Type": "application/x-www-form-urlencoded",
-        "User-Agent": `TripTales/1.0${process.env.OSM_CONTACT_EMAIL ? ` (${process.env.OSM_CONTACT_EMAIL})` : ""}`,
-      },
-      timeout: probeTimeoutMs,
-    },
+  const startedAt = Date.now();
+  const servers = await Promise.all(
+    getOverpassEndpoints().map(async (endpoint) => {
+      const serverStartedAt = Date.now();
+      try {
+        await queryOverpass("[out:json][timeout:5];node(1);out;", { timeoutMs: probeTimeoutMs, endpoints: [endpoint] });
+        return { host: new URL(endpoint).host, status: "ok", durationMs: Date.now() - serverStartedAt };
+      } catch (error) {
+        return {
+          host: new URL(endpoint).host,
+          status: "error",
+          durationMs: Date.now() - serverStartedAt,
+          errorCode: error.attempts?.[0]?.error?.replace(/[^A-Za-z0-9_]/g, "_").slice(0, 40) || "PROBE_FAILED",
+        };
+      }
+    }),
   );
-  if (!response.data || !Array.isArray(response.data.elements)) {
-    throw new Error("Overpass returned an invalid response");
-  }
+  return {
+    status: servers.some((server) => server.status === "ok") ? "ok" : "error",
+    durationMs: Date.now() - startedAt,
+    servers,
+  };
 };
 
 const checkResend = async () => {
@@ -116,7 +132,7 @@ const getChecks = async () => {
       await mongoose.connection.db.admin().ping();
     }),
     makeCheck(checkNominatim),
-    makeCheck(checkOverpass),
+    checkOverpass(),
     emailCheck,
   ]);
   checks.database = database;

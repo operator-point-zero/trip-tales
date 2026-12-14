@@ -7,11 +7,11 @@ import { generateText } from "../../services/aiProvider.js";
 import { getNextNarrationStyle } from "../../services/narrationStyles.js";
 import { deduplicatePlaces } from "../../services/deduplicatePlaces.js";
 import { getOsmTourismPlaceTypes, isOsmTourismPlace } from "../../services/osmTourismPlaces.js";
+import { queryOverpass } from "../../services/overpass.js";
 
 const router = express.Router();
 
 const nominatimUrl = process.env.OSM_NOMINATIM_URL || "https://nominatim.openstreetmap.org/reverse";
-const overpassUrl = process.env.OSM_OVERPASS_URL || "https://overpass-api.de/api/interpreter";
 const osmUserAgent = `TripTales/1.0${process.env.OSM_CONTACT_EMAIL ? ` (${process.env.OSM_CONTACT_EMAIL})` : ""}`;
 const locationNameCache = new Map();
 let nominatimQueue = Promise.resolve();
@@ -115,14 +115,8 @@ const getNearbyPlaces = async (lat, lon, radius = 15000) => {
 );
 out center 300;`;
   try {
-    const response = await axios.post(overpassUrl, `data=${encodeURIComponent(query)}`, {
-      headers: {
-        "Content-Type": "application/x-www-form-urlencoded",
-        "User-Agent": osmUserAgent,
-      },
-      timeout: 30000,
-    });
-    const places = (response.data.elements || [])
+    const { data } = await queryOverpass(query, { timeoutMs: 30000 });
+    const places = (data.elements || [])
       .filter(element =>
         element.tags?.name &&
         (element.lat !== undefined || element.center) &&

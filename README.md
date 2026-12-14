@@ -58,7 +58,9 @@ Provider and model values are selected from environment configuration rather tha
 
 ## Places and geocoding
 
-Experience discovery uses OpenStreetMap data through the public Nominatim reverse-geocoding and Overpass API services. These services require no API key; their endpoints can be changed with `OSM_NOMINATIM_URL` and `OSM_OVERPASS_URL` in `.env`. Set `OSM_CONTACT_EMAIL` to identify your application in service requests.
+Experience discovery uses OpenStreetMap data through the public Nominatim reverse-geocoding and Overpass API services. These services require no API key. Set `OSM_CONTACT_EMAIL` to identify your application in service requests; the OpenStreetMap usage policies ask for it.
+
+The Nominatim endpoint can be changed with `OSM_NOMINATIM_URL`. Overpass queries are sent to several public servers in turn until one returns valid data: `OSM_OVERPASS_URL` (if set), then overpass-api.de, overpass.private.coffee and maps.mail.ru. A server is skipped when it times out, returns an error status, returns an HTML error page, or reports a runtime error. Set `OSM_OVERPASS_URLS` to a comma-separated list to replace that order entirely, for example with a hosted or self-hosted Overpass server. `GET /api/health` probes every Overpass server and lists each one's result under `checks.overpass.servers`.
 
 Nearby-place discovery is restricted to named visitor attractions, museums, artworks, viewpoints, cultural institutions, historic and heritage features, notable architecture, religious sites, parks, nature reserves, and protected/national areas. The query does not request general shops, offices, crafts, or industrial places; records carrying those business tags are excluded even if they also have a tourist tag. OSM coverage and tagging vary by region, so no query can guarantee that every site is classified consistently.
 
